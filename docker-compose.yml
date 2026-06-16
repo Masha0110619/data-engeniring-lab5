@@ -1,0 +1,250 @@
+services:
+
+  topic-init-lab4:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: topic-init-lab4
+    networks:
+      - kafka-net
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo 'Creating result topics...'
+        kafka-topics --create --if-not-exists --bootstrap-server broker1:29092 --topic result-avg-duration  --partitions 3 --replication-factor 2
+        kafka-topics --create --if-not-exists --bootstrap-server broker1:29092 --topic result-trip-count    --partitions 3 --replication-factor 2
+        kafka-topics --create --if-not-exists --bootstrap-server broker1:29092 --topic result-top-station   --partitions 3 --replication-factor 2
+        kafka-topics --create --if-not-exists --bootstrap-server broker1:29092 --topic result-top3-stations --partitions 3 --replication-factor 2
+        echo 'Done:'
+        kafka-topics --list --bootstrap-server broker1:29092
+
+  streams-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: streams-app
+    depends_on:
+      topic-init-lab4:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: broker1:29092,broker2:29093
+      INPUT_TOPIC: Topic1
+    networks:
+      - kafka-net
+
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    volumes:
+      - ./minio_data:/data
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      MINIO_DOMAIN: minio
+    networks:
+      local-iceberg-lakehouse:
+        aliases:
+          - warehouse.minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: ["server", "/data", "--console-address", ":9001"]
+
+  minio-client:
+    image: minio/mc:latest
+    container_name: minio-client
+    depends_on:
+      - minio
+    networks:
+      - local-iceberg-lakehouse
+    entrypoint: >
+      /bin/sh -c "
+      until (mc alias set minio http://minio:9000 admin password) do echo '...waiting...' && sleep 2; done;
+      mc rm -r --force minio/warehouse || true;
+      mc mb minio/warehouse;
+      mc anonymous set public minio/warehouse;
+      echo 'MinIO bucket ready';
+      tail -f /dev/null
+      "
+
+  polaris:
+    image: apache/polaris:latest
+    platform: linux/amd64
+    container_name: polaris
+    depends_on:
+      - minio-client
+    ports:
+      - "8181:8181"
+      - "8182:8182"
+    networks:
+      - local-iceberg-lakehouse
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: dummy-region
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ENDPOINT_URL_STS: http://minio:9000
+      POLARIS_BOOTSTRAP_CREDENTIALS: default-realm,root,secret
+      polaris.features.DROP_WITH_PURGE_ENABLED: "true"
+      polaris.realm-context.realms: default-realm
+    healthcheck:
+#      test: ["CMD", "curl", "-f", "http://localhost:8181/"]
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/8181'"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+#  polaris-init:
+#    image: alpine:3.19
+#    container_name: polaris-init
+#    depends_on:
+#      polaris:
+#        condition: service_healthy
+#    networks:
+#      - local-iceberg-lakehouse
+#    entrypoint: ["/bin/sh", "-c"]
+#    command:
+#      - |
+#        apk add --no-cache curl jq > /dev/null 2>&1
+#
+#        echo '=== Отримуємо токен ==='
+#        TOKEN=$$(curl -s -X POST \
+#          http://polaris:8181/api/catalog/v1/oauth/tokens \
+#          -d 'grant_type=client_credentials&client_id=root&client_secret=secret&scope=PRINCIPAL_ROLE:ALL' \
+#          | jq -r '.access_token')
+#
+#        [ -z "$$TOKEN" ] || [ "$$TOKEN" = "null" ] && echo 'ПОМИЛКА: токен не отримано' && exit 1
+#        echo "Токен: $${TOKEN:0:20}..."
+#
+#        echo '=== Створюємо каталог ==='
+#        curl -s -X POST -H "Authorization: Bearer $$TOKEN" \
+#          http://polaris:8181/api/management/v1/catalogs \
+#          --json '{
+#            "name": "polariscatalog",
+#            "type": "INTERNAL",
+#            "properties": {
+#              "default-base-location": "s3://warehouse",
+#              "s3.endpoint": "http://minio:9000",
+#              "s3.path-style-access": "true",
+#              "s3.access-key-id": "admin",
+#              "s3.secret-access-key": "password",
+#              "s3.region": "dummy-region"
+#            },
+#            "storageConfigInfo": {
+#              "roleArn": "arn:aws:iam::000000000000:role/minio-polaris-role",
+#              "storageType": "S3",
+#              "allowedLocations": ["s3://warehouse/*"]
+#            }
+#          }'
+#
+#        echo '=== Налаштовуємо ролі ==='
+#        curl -s -X PUT -H "Authorization: Bearer $$TOKEN" \
+#          "http://polaris:8181/api/management/v1/catalogs/polariscatalog/catalogroles/catalog_admin/grants" \
+#          --json '{"grant":{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}}'
+#
+#        curl -s -X POST -H "Authorization: Bearer $$TOKEN" \
+#          http://polaris:8181/api/management/v1/principal-roles \
+#          --json '{"principalRole":{"name":"data_engineer"}}'
+#
+#        curl -s -X PUT -H "Authorization: Bearer $$TOKEN" \
+#          "http://polaris:8181/api/management/v1/principalroles/data_engineer/catalog-roles/polariscatalog" \
+#          --json '{"catalogRole":{"name":"catalog_admin"}}'
+#
+#        curl -s -X PUT -H "Authorization: Bearer $$TOKEN" \
+#          "http://polaris:8181/api/management/v1/principals/root/principal-roles" \
+#          --json '{"principalRole":{"name":"data_engineer"}}'
+#
+#        echo '=== Polaris готовий! ==='
+
+  polaris-init:
+    image: alpine:3.19
+    container_name: polaris-init
+    depends_on:
+      polaris:
+        condition: service_healthy
+    networks:
+      - local-iceberg-lakehouse
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        apk add --no-cache curl jq > /dev/null 2>&1
+
+        echo '=== Отримуємо токен ==='
+        TOKEN=$$(curl -s -X POST \
+          http://polaris:8181/api/catalog/v1/oauth/tokens \
+          -d 'grant_type=client_credentials&client_id=root&client_secret=secret&scope=PRINCIPAL_ROLE:ALL' \
+          | jq -r '.access_token')
+
+        [ -z "$$TOKEN" ] || [ "$$TOKEN" = "null" ] && echo 'ПОМИЛКА: токен не отримано' && exit 1
+        echo "Токен: $${TOKEN:0:20}..."
+
+        echo '=== Створюємо каталог ==='
+        curl -s -X POST \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"name":"polariscatalog","type":"INTERNAL","properties":{"default-base-location":"s3://warehouse","s3.endpoint":"http://minio:9000","s3.path-style-access":"true","s3.access-key-id":"admin","s3.secret-access-key":"password","s3.region":"dummy-region"},"storageConfigInfo":{"roleArn":"arn:aws:iam::000000000000:role/minio-polaris-role","storageType":"S3","allowedLocations":["s3://warehouse/*"]}}' \
+          http://polaris:8181/api/management/v1/catalogs
+
+        echo '=== Створюємо catalog role ==='
+        curl -s -X POST \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"catalogRole":{"name":"catalog_admin"}}' \
+          "http://polaris:8181/api/management/v1/catalogs/polariscatalog/catalogRoles"
+
+        echo '=== Даємо права catalog_admin ==='
+        curl -s -X PUT \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"grant":{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}}' \
+          "http://polaris:8181/api/management/v1/catalogs/polariscatalog/catalogRoles/catalog_admin/grants"
+
+        echo '=== Створюємо principal role ==='
+        curl -s -X POST \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"principalRole":{"name":"data_engineer"}}' \
+          http://polaris:8181/api/management/v1/principal-roles
+
+        echo '=== Прив'"'"'язуємо ролі ==='
+        curl -s -X PUT \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"catalogRole":{"name":"catalog_admin"}}' \
+          "http://polaris:8181/api/management/v1/principalRoles/data_engineer/catalogRoles/polariscatalog"
+
+        echo '=== Даємо root роль data_engineer ==='
+        curl -s -X PUT \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"principalRole":{"name":"data_engineer"}}' \
+          "http://polaris:8181/api/management/v1/principals/root/principal-roles"
+
+        echo '=== Polaris готовий! ==='
+        
+        
+
+  trino:
+    image: trinodb/trino:latest
+    container_name: trino
+    depends_on:
+      polaris-init:
+        condition: service_completed_successfully
+    ports:
+      - "8083:8080"
+    environment:
+      - TRINO_JVM_OPTS=-Xmx2G
+    networks:
+      - local-iceberg-lakehouse
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog
+      - ./queries.sql:/etc/trino/queries.sql
+
+
+networks:
+  kafka-net:
+    external: true
+    name: lab3_kafka-net
+  local-iceberg-lakehouse:
+    name: local-iceberg-lakehouse
+    driver: bridge
